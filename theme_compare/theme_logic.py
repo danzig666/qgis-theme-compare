@@ -92,16 +92,14 @@ class DiffNode:
         self.name = name
         self.path = path            # "Group/Subgroup"
         self.layer = layer
+        # Kept as text: the layer object may be deleted while the row is still shown
+        self.layer_id = layer.id() if layer is not None else None
         self.tree_node = tree_node
         self.a = NodeState()
         self.b = NodeState()
         self.differences = []       # list of (category, text)
         self.legend_labels = {}
         self.children = []
-
-    @property
-    def layer_id(self):
-        return self.layer.id() if self.layer is not None else None
 
     def categories(self):
         return {cat for cat, _ in self.differences}
@@ -162,7 +160,9 @@ class _RecordView:
         st.styles_available = len(layer.styleManager().styles()) if layer.styleManager() else 1
         if lr is None:
             return st
-        st.checked = bool(getattr(lr, "isVisible", True))
+        # A theme has a record for every checked layer. Its isVisible is only False
+        # when a parent group is off, which parent_visible already takes care of.
+        st.checked = True
         st.visible = parent_visible and st.checked
         st.style = lr.currentStyle if lr.usingCurrentStyle else None
         if all_legend_keys:
@@ -312,6 +312,31 @@ def _all_group_names(root):
     return names
 
 
+def _update_effective_visibility(record, root, checked_groups, copied_layers, copied_groups):
+    """Set the isVisible flag of the copied layers, and of the layers in copied groups.
+
+    QGIS stores the rendered visibility there; layouts that follow a theme use it.
+    """
+    visible = {}
+
+    def walk(group, group_visible, copied):
+        for child in group.children():
+            if QgsLayerTree.isGroup(child):
+                full = _group_full_name(child)
+                walk(child, group_visible and full in checked_groups, copied or full in copied_groups)
+            elif QgsLayerTree.isLayer(child):
+                layer_id = child.layerId()
+                if copied or layer_id in copied_layers:
+                    visible[layer_id] = visible.get(layer_id, False) or group_visible
+
+    walk(root, True, False)
+    layer_records = record.layerRecords()
+    for lr in layer_records:
+        if hasattr(lr, "isVisible") and lr.layer() is not None and lr.layer().id() in visible:
+            lr.isVisible = visible[lr.layer().id()]
+    record.setLayerRecords(layer_records)
+
+
 def copy_node_state(project, root, model, source_key, target_theme, nodes):
     """Copy the state of the given DiffNodes from source theme to target theme.
 
@@ -331,6 +356,8 @@ def copy_node_state(project, root, model, source_key, target_theme, nodes):
     checked_groups = set(dst.checkedGroupNodes()) if dst.hasCheckedStateInfo() else set(_all_group_names(root))
     expanded_groups = set(dst.expandedGroupNodes()) if dst.hasExpandedStateInfo() else None
     groups_touched = False
+    copied_layers = set()
+    copied_groups = set()
     count = 0
 
     for node in nodes:
@@ -339,6 +366,7 @@ def copy_node_state(project, root, model, source_key, target_theme, nodes):
             src_lr = src_view.layers.get(node.layer.id())
             if src_lr is not None:
                 dst.addLayerRecord(src_lr)
+            copied_layers.add(node.layer.id())
             count += 1
         elif node.kind == "group" and node.tree_node is not None:
             full = _group_full_name(node.tree_node)
@@ -353,6 +381,7 @@ def copy_node_state(project, root, model, source_key, target_theme, nodes):
                 else:
                     expanded_groups.discard(full)
             groups_touched = True
+            copied_groups.add(full)
             count += 1
 
     if groups_touched:
@@ -360,5 +389,6 @@ def copy_node_state(project, root, model, source_key, target_theme, nodes):
         dst.setCheckedGroupNodes(checked_groups)
         if expanded_groups is not None:
             dst.setExpandedGroupNodes(expanded_groups)
+    _update_effective_visibility(dst, root, checked_groups, copied_layers, copied_groups)
     collection.update(target_theme, dst)
     return count

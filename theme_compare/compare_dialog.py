@@ -412,7 +412,7 @@ class ThemeCompareDialog(QDialog):
         project = QgsProject.instance()
         project.readProject.connect(self._on_project_changed)
         project.cleared.connect(self._on_project_changed)
-        project.layersRemoved.connect(self._schedule_refresh)
+        project.layersRemoved.connect(self._on_nodes_removed)
         if hasattr(project, "mapThemeCollectionChanged"):
             project.mapThemeCollectionChanged.connect(self._on_project_changed)
         self._connect_collection()
@@ -432,22 +432,20 @@ class ThemeCompareDialog(QDialog):
         self._connected_collection = None
         if c is None:
             return
-        for sig, slot in ((c.mapThemesChanged, self.reload_themes),
-                          (c.mapThemeChanged, self._schedule_refresh),
-                          (getattr(c, "mapThemeRenamed", None), self._on_theme_renamed)):
-            if sig is None:
-                continue
+        for name, slot in (("mapThemesChanged", self.reload_themes),
+                           ("mapThemeChanged", self._schedule_refresh),
+                           ("mapThemeRenamed", self._on_theme_renamed)):
             try:
-                sig.disconnect(slot)
-            except (TypeError, RuntimeError):
-                pass
+                getattr(c, name).disconnect(slot)
+            except (AttributeError, TypeError, RuntimeError):
+                pass  # RuntimeError: QGIS deletes the collection with its project
 
     def _connect_tree(self):
         self._disconnect_tree()
         root = QgsProject.instance().layerTreeRoot()
         root.visibilityChanged.connect(self._on_tree_changed)
         root.addedChildren.connect(self._on_tree_changed)
-        root.removedChildren.connect(self._on_tree_changed)
+        root.removedChildren.connect(self._on_nodes_removed)
         root.nameChanged.connect(self._on_tree_changed)
         root.expandedChanged.connect(self._on_tree_changed)
         model = self._layer_tree_model()
@@ -460,13 +458,14 @@ class ThemeCompareDialog(QDialog):
         self._connected_root = self._connected_model = None
         pairs = []
         if root is not None:
-            pairs += [root.visibilityChanged, root.addedChildren, root.removedChildren,
-                      root.nameChanged, root.expandedChanged]
+            pairs += [(root.visibilityChanged, self._on_tree_changed), (root.addedChildren, self._on_tree_changed),
+                      (root.removedChildren, self._on_nodes_removed), (root.nameChanged, self._on_tree_changed),
+                      (root.expandedChanged, self._on_tree_changed)]
         if model is not None:
-            pairs.append(model.dataChanged)
-        for sig in pairs:
+            pairs.append((model.dataChanged, self._on_tree_changed))
+        for sig, slot in pairs:
             try:
-                sig.disconnect(self._on_tree_changed)
+                sig.disconnect(slot)
             except (TypeError, RuntimeError):
                 pass
 
@@ -475,7 +474,7 @@ class ThemeCompareDialog(QDialog):
         project = QgsProject.instance()
         sigs = [(project.readProject, self._on_project_changed),
                 (project.cleared, self._on_project_changed),
-                (project.layersRemoved, self._schedule_refresh)]
+                (project.layersRemoved, self._on_nodes_removed)]
         if hasattr(project, "mapThemeCollectionChanged"):
             sigs.append((project.mapThemeCollectionChanged, self._on_project_changed))
         for sig, slot in sigs:
@@ -499,6 +498,11 @@ class ThemeCompareDialog(QDialog):
     def _on_tree_changed(self, *args):
         if self.act_auto.isChecked() and self.isVisible():
             self._schedule_refresh()
+
+    def _on_nodes_removed(self, *args):
+        # The rows refer to deleted layers and groups now, so rebuild them even
+        # when automatic refresh is off
+        self._refresh_timer.start()
 
     def _schedule_refresh(self, *args):
         if self.act_auto.isChecked():
